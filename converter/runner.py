@@ -1,3 +1,6 @@
+import os
+import signal
+import subprocess
 import tempfile
 import threading
 import time
@@ -8,8 +11,6 @@ import psutil
 from converter import messages
 from converter.messages import ConvertError
 
-import subprocess
-
 POLL_S = 0.2
 
 
@@ -17,31 +18,42 @@ class Cancelled(Exception):
     """The job was cancelled while a child process was running."""
 
 
-def _tree(proc: psutil.Process) -> list[psutil.Process]:
+def _descendants(proc: psutil.Process) -> list[psutil.Process]:
     try:
-        return [proc, *proc.children(recursive=True)]
+        return proc.children(recursive=True)
     except psutil.Error:
-        return [proc]
-
-
-def _tree_rss(proc: psutil.Process) -> int:
-    total = 0
-    for p in _tree(proc):
+        pass
+    # Listing the whole subtree failed: walk it one process at a time.
+    found: list[psutil.Process] = []
+    todo = [proc]
+    while todo:
+        p = todo.pop()
         try:
-            total += p.memory_info().rss
+            kids = p.children()
         except psutil.Error:
-            pass
-    return total
+            continue
+        found.extend(kids)
+        todo.extend(kids)
+    return found
 
 
-def _kill_tree(proc: psutil.Process) -> None:
-    procs = _tree(proc)
+def _kill_all(procs: list[psutil.Process]) -> None:
     for p in procs:
         try:
             p.kill()
         except psutil.Error:
             pass
-    psutil.wait_procs(procs, timeout=5)
+    psutil.wait_procs(procs, timeout=1)
+
+
+def _rss(procs) -> int:
+    total = 0
+    for p in procs:
+        try:
+            total += p.memory_info().rss
+        except psutil.Error:
+            pass
+    return total
 
 
 def run_limited(
@@ -51,12 +63,18 @@ def run_limited(
     timeout_s: float,
     memory_limit: int,
     cancel: threading.Event,
+    env: dict[str, str] | None = None,
 ) -> None:
-    """Run cmd; kill its whole process tree on timeout, memory excess, cancel or error."""
+    """Run cmd; kill its whole process tree on every exit path."""
+    posix = os.name == 'posix'
     with tempfile.TemporaryFile() as out:
-        child = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=out, stdin=subprocess.DEVNULL)
+        child = subprocess.Popen(
+            cmd, cwd=cwd, env=env, stdout=out, stderr=out, stdin=subprocess.DEVNULL,
+            start_new_session=posix,
+        )
+        ps = psutil.Process(child.pid)
+        seen: dict[int, psutil.Process] = {child.pid: ps}
         try:
-            ps = psutil.Process(child.pid)
             deadline = time.monotonic() + timeout_s
             while True:
                 try:
@@ -64,21 +82,24 @@ def run_limited(
                     break
                 except subprocess.TimeoutExpired:
                     pass
+                for d in _descendants(ps):
+                    seen.setdefault(d.pid, d)
+                alive = [p for p in seen.values() if p.is_running()]
                 if cancel.is_set():
-                    _kill_tree(ps)
                     raise Cancelled()
-                if _tree_rss(ps) > memory_limit:
-                    _kill_tree(ps)
+                if _rss(alive) > memory_limit:
                     raise ConvertError(messages.TOO_BIG_MEMORY, 422)
                 if time.monotonic() >= deadline:
-                    _kill_tree(ps)
                     raise ConvertError(messages.TIMEOUT, 422)
         finally:
-            if child.poll() is None:
+            for d in _descendants(ps):
+                seen.setdefault(d.pid, d)
+            _kill_all([p for p in seen.values() if p.is_running()])
+            if posix:
                 try:
-                    _kill_tree(psutil.Process(child.pid))
-                except psutil.Error:
-                    child.kill()
+                    os.killpg(child.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
             child.wait()
     if code != 0:
         raise ConvertError(messages.UNREADABLE, 422)

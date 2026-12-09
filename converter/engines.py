@@ -8,6 +8,8 @@ from converter.sniff import Kind
 
 RunFn = Callable[[list[str], Path], None]
 
+CLI_PATH = Path(__file__).resolve().with_name('pdf2docx_cli.py')
+
 
 class Engine(Protocol):
     def to_pdf(self, src: Path, kind: Kind, work: Path, run: RunFn) -> Path: ...
@@ -22,6 +24,7 @@ def _need(path: Path) -> Path:
 
 
 def _soffice(src: Path, work: Path, run: RunFn) -> Path:
+    work = work.resolve()
     run(
         [
             'soffice',
@@ -38,12 +41,12 @@ class RealEngine:
     def to_pdf(self, src: Path, kind: Kind, work: Path, run: RunFn) -> Path:
         if kind == 'epub':
             book = work / 'book.docx'
-            run(['pandoc', str(src), '-o', str(book)], work)
+            run(['pandoc', '--sandbox', str(src), '-o', str(book)], work)
             _need(book)
             src = book
         return _soffice(src, work, run)
 
     def to_word(self, src: Path, work: Path, run: RunFn) -> Path:
         out = work / 'out.docx'
-        run([sys.executable, '-m', 'converter.pdf2docx_cli', str(src), str(out)], work)
+        run([sys.executable, str(CLI_PATH), str(src), str(out)], work)
         return _need(out)
