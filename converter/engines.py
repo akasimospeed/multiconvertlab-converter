@@ -1,0 +1,49 @@
+import sys
+from pathlib import Path
+from typing import Callable, Protocol
+
+from converter import messages
+from converter.messages import ConvertError
+from converter.sniff import Kind
+
+RunFn = Callable[[list[str], Path], None]
+
+
+class Engine(Protocol):
+    def to_pdf(self, src: Path, kind: Kind, work: Path, run: RunFn) -> Path: ...
+
+    def to_word(self, src: Path, work: Path, run: RunFn) -> Path: ...
+
+
+def _need(path: Path) -> Path:
+    if not path.is_file():
+        raise ConvertError(messages.UNREADABLE, 422)
+    return path
+
+
+def _soffice(src: Path, work: Path, run: RunFn) -> Path:
+    run(
+        [
+            'soffice',
+            f'-env:UserInstallation={(work / "lo-profile").as_uri()}',
+            '--headless', '--norestore', '--nolockcheck',
+            '--convert-to', 'pdf', '--outdir', str(work), str(src),
+        ],
+        work,
+    )
+    return _need(work / f'{src.stem}.pdf')
+
+
+class RealEngine:
+    def to_pdf(self, src: Path, kind: Kind, work: Path, run: RunFn) -> Path:
+        if kind == 'epub':
+            book = work / 'book.docx'
+            run(['pandoc', str(src), '-o', str(book)], work)
+            _need(book)
+            src = book
+        return _soffice(src, work, run)
+
+    def to_word(self, src: Path, work: Path, run: RunFn) -> Path:
+        out = work / 'out.docx'
+        run([sys.executable, '-m', 'converter.pdf2docx_cli', str(src), str(out)], work)
+        return _need(out)
