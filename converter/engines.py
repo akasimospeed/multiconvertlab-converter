@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 from typing import Callable, Protocol
@@ -37,11 +38,22 @@ def _soffice(src: Path, work: Path, run: RunFn) -> Path:
     return _need(work / f'{src.stem}.pdf')
 
 
+def _pandoc_cmd(src: Path, book: Path) -> list[str]:
+    # --sandbox: an untrusted EPUB may not read server files or fetch URLs.
+    # In sandbox mode Debian's pandoc can't open its own data files, so the
+    # image makes the default reference.docx at build time (PANDOC_REFERENCE_DOC).
+    cmd = ['pandoc', '--sandbox']
+    ref = os.environ.get('PANDOC_REFERENCE_DOC')
+    if ref:
+        cmd.append(f'--reference-doc={ref}')
+    return cmd + [str(src), '-o', str(book)]
+
+
 class RealEngine:
     def to_pdf(self, src: Path, kind: Kind, work: Path, run: RunFn) -> Path:
         if kind == 'epub':
             book = work / 'book.docx'
-            run(['pandoc', '--sandbox', str(src), '-o', str(book)], work)
+            run(_pandoc_cmd(src, book), work)
             _need(book)
             src = book
         return _soffice(src, work, run)

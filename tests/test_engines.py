@@ -37,7 +37,17 @@ def test_docx_command(tmp_path):
     ]
 
 
-def test_epub_runs_pandoc_then_soffice(tmp_path):
+def test_epub_uses_reference_doc_when_set(tmp_path, monkeypatch):
+    from converter.engines import _pandoc_cmd
+
+    monkeypatch.setenv('PANDOC_REFERENCE_DOC', '/app/reference.docx')
+    assert _pandoc_cmd(Path('in.epub'), Path('out.docx')) == [
+        'pandoc', '--sandbox', '--reference-doc=/app/reference.docx', 'in.epub', 'out.docx',
+    ]
+
+
+def test_epub_runs_pandoc_then_soffice(tmp_path, monkeypatch):
+    monkeypatch.delenv('PANDOC_REFERENCE_DOC', raising=False)
     src = tmp_path / 'input.epub'
     src.write_bytes(b'x')
     run = Recorder(['book.docx', 'book.pdf'])

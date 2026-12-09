@@ -64,8 +64,10 @@ def test_pandoc_reads_the_sample_epub(tmp_path):
 
     src = tmp_path / 'input.epub'
     shutil.copy(DATA / 'book.epub', src)
+    from converter.engines import _pandoc_cmd
+
     r = subprocess.run(
-        ['pandoc', '--sandbox', str(src), '-o', str(tmp_path / 'book.docx')],
+        _pandoc_cmd(src, tmp_path / 'book.docx'),
         capture_output=True, text=True, cwd=tmp_path,
     )
     version = subprocess.run(['pandoc', '--version'], capture_output=True, text=True).stdout.splitlines()[0]

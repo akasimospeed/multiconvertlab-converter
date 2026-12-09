@@ -11,6 +11,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+# pandoc runs with --sandbox (untrusted EPUBs), where it can't open its own
+# data files: give it the default Word template as an explicit file.
+RUN pandoc -o /app/reference.docx --print-default-data-file reference.docx
+ENV PANDOC_REFERENCE_DOC=/app/reference.docx
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 RUN useradd --create-home --uid 10001 app
