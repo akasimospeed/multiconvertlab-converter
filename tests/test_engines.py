@@ -54,7 +54,7 @@ def test_pdf_to_word_command(tmp_path):
     run = Recorder(['out.docx'])
     out = RealEngine().to_word(src, tmp_path, run)
     assert out == tmp_path / 'out.docx'
-    assert run.calls[0][0] == [sys.executable, str(CLI_PATH), str(src), str(tmp_path / 'out.docx')]
+    assert run.calls[0][0] == [sys.executable, '-I', str(CLI_PATH), str(src), str(tmp_path / 'out.docx')]
 
 
 def test_missing_output_unreadable(tmp_path):
@@ -89,7 +89,7 @@ def test_cli_runs_from_job_folder(tmp_path):
     doc.new_page().insert_text((72, 72), 'Hello world')
     doc.save(tmp_path / 'in.pdf')
     r = subprocess.run(
-        [sys.executable, str(CLI_PATH), str(tmp_path / 'in.pdf'), str(tmp_path / 'out.docx')],
+        [sys.executable, '-I', str(CLI_PATH), str(tmp_path / 'in.pdf'), str(tmp_path / 'out.docx')],
         cwd=tmp_path, capture_output=True,
     )
     assert r.returncode == 0, r.stderr
@@ -99,5 +99,5 @@ def test_cli_runs_from_job_folder(tmp_path):
 def test_cli_wrong_args_exit_2(tmp_path):
     import subprocess
 
-    r = subprocess.run([sys.executable, str(CLI_PATH)], cwd=tmp_path, capture_output=True)
+    r = subprocess.run([sys.executable, '-I', str(CLI_PATH)], cwd=tmp_path, capture_output=True)
     assert r.returncode == 2

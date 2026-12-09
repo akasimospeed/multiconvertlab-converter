@@ -72,9 +72,11 @@ def run_limited(
             cmd, cwd=cwd, env=env, stdout=out, stderr=out, stdin=subprocess.DEVNULL,
             start_new_session=posix,
         )
-        ps = psutil.Process(child.pid)
-        seen: dict[int, psutil.Process] = {child.pid: ps}
+        seen: dict[int, psutil.Process] = {}
+        ps = None
         try:
+            ps = psutil.Process(child.pid)
+            seen[child.pid] = ps
             deadline = time.monotonic() + timeout_s
             while True:
                 try:
@@ -92,8 +94,9 @@ def run_limited(
                 if time.monotonic() >= deadline:
                     raise ConvertError(messages.TIMEOUT, 422)
         finally:
-            for d in _descendants(ps):
-                seen.setdefault(d.pid, d)
+            if ps is not None:
+                for d in _descendants(ps):
+                    seen.setdefault(d.pid, d)
             _kill_all([p for p in seen.values() if p.is_running()])
             if posix:
                 try:

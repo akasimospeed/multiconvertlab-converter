@@ -48,5 +48,5 @@ class RealEngine:
 
     def to_word(self, src: Path, work: Path, run: RunFn) -> Path:
         out = work / 'out.docx'
-        run([sys.executable, str(CLI_PATH), str(src), str(out)], work)
+        run([sys.executable, '-I', str(CLI_PATH), str(src), str(out)], work)
         return _need(out)

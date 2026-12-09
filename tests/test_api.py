@@ -1,0 +1,329 @@
+import logging
+import sys
+import tempfile
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from converter import messages
+from converter.app import create_app
+from converter.messages import ConvertError
+from converter.settings import Settings
+
+SITE = 'https://www.multiconvertlab.com'
+DOCX_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class FakeEngine:
+    def __init__(self):
+        self.gate: threading.Event | None = None
+        self.error: Exception | None = None
+        self.sleep_cmd = False
+        self.runs = 0
+
+    def _go(self, work, name, run):
+        self.runs += 1
+        if self.gate:
+            self.gate.wait(20)
+        if self.sleep_cmd:
+            run([sys.executable, '-c', 'import time; time.sleep(60)'], work)
+        if self.error:
+            raise self.error
+        out = work / name
+        out.write_bytes(b'RESULT')
+        return out
+
+    def to_pdf(self, src, kind, work, run):
+        return self._go(work, 'out.pdf', run)
+
+    def to_word(self, src, work, run):
+        return self._go(work, 'out.docx', run)
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    return tmp_path / 'mcl-jobs'
+
+
+@pytest.fixture
+def engine():
+    e = FakeEngine()
+    yield e
+    if e.gate:
+        e.gate.set()
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+def make_client(engine, clock, **kw):
+    settings = Settings(allowed_origins=(SITE, 'http://localhost:3000'), **kw)
+    return TestClient(create_app(settings, engine, clock))
+
+
+@pytest.fixture
+def client(root, engine, clock):
+    with make_client(engine, clock) as c:
+        try:
+            yield c
+        finally:
+            if engine.gate:  # let a blocked fake job end before the app shuts down
+                engine.gate.set()
+
+
+def post(client, data: bytes, name='a.docx', tool='to-pdf', origin=SITE, ip=None):
+    headers = {}
+    if origin:
+        headers['Origin'] = origin
+    if ip:
+        headers['True-Client-IP'] = ip
+    return client.post('/jobs', files={'file': (name, data)}, data={'tool': tool}, headers=headers)
+
+
+def wait_for(client, job_id, state, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        body = client.get(f'/jobs/{job_id}').json()
+        if body.get('state') == state:
+            return body
+        time.sleep(0.05)
+    raise AssertionError(f'never reached {state}: {body}')
+
+
+@pytest.fixture
+def docx_bytes(make_docx):
+    return make_docx().read_bytes()
+
+
+def test_health(client):
+    assert client.get('/health').json() == {'ok': True}
+
+
+def test_post_requires_allowed_origin(client, docx_bytes):
+    for origin in (None, 'https://evil.example'):
+        r = post(client, docx_bytes, origin=origin)
+        assert r.status_code == 403 and r.json() == {'message': messages.ORIGIN}
+
+
+def test_cors_preflight_allows_site(client):
+    r = client.options(
+        '/jobs',
+        headers={'Origin': SITE, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type'},
+    )
+    assert r.status_code == 200
+    assert r.headers['access-control-allow-origin'] == SITE
+    bad = client.options('/jobs', headers={'Origin': 'https://evil.example', 'Access-Control-Request-Method': 'POST'})
+    assert 'access-control-allow-origin' not in bad.headers
+
+
+def test_error_responses_carry_cors_header(client, docx_bytes):
+    r = post(client, docx_bytes, tool='to-word')
+    assert r.headers['access-control-allow-origin'] == SITE
+
+
+def test_too_big_upload(client, root):
+    r = post(client, b'0' * 20_000_001)
+    assert r.status_code == 413 and r.json() == {'message': messages.TOO_BIG_UPLOAD}
+    assert list(root.iterdir()) == []
+
+
+def test_too_big_by_content_length_refused_early(client, root):
+    r = post(client, b'0' * 22_000_000)
+    assert r.status_code == 413 and r.json() == {'message': messages.TOO_BIG_UPLOAD}
+    assert list(root.iterdir()) == []
+
+
+def test_wrong_type_each_tool(client, root, make_pdf, docx_bytes):
+    r = post(client, make_pdf().read_bytes(), name='a.pdf', tool='to-pdf')
+    assert r.status_code == 415 and r.json() == {'message': messages.WRONG_TYPE_PDF}
+    r = post(client, docx_bytes, tool='to-word')
+    assert r.status_code == 415 and r.json() == {'message': messages.WRONG_TYPE_WORD}
+    assert list(root.iterdir()) == []
+
+
+def test_unreadable_and_bad_tool(client, root, docx_bytes):
+    r = post(client, b'hello', name='a.docx')
+    assert r.status_code == 415 and r.json() == {'message': messages.UNREADABLE}
+    r = post(client, docx_bytes, tool='nope')
+    assert r.status_code == 400
+    assert list(root.iterdir()) == []
+
+
+def test_31_page_pdf_refused_before_queue(client, root, engine, make_pdf):
+    r = post(client, make_pdf(pages=31).read_bytes(), name='a.pdf', tool='to-word')
+    assert r.status_code == 422 and r.json() == {'message': messages.TOO_MANY_PAGES}
+    assert list(root.iterdir()) == []
+    assert engine.runs == 0
+
+
+def test_protected_pdf_refused(client, make_pdf):
+    r = post(client, make_pdf(password='x').read_bytes(), name='a.pdf', tool='to-word')
+    assert r.status_code == 422 and r.json() == {'message': messages.PROTECTED}
+
+
+def test_flow_done_and_download(client, root, docx_bytes):
+    r = post(client, docx_bytes)
+    assert r.status_code == 202
+    body = r.json()
+    assert body['position'] == 0 and body['estimate_s'] == 9  # 6 + 3 * 1 MB (rounded up)
+    wait_for(client, body['id'], 'done')
+    f = client.get(f'/jobs/{body["id"]}/file')
+    assert f.status_code == 200 and f.content == b'RESULT'
+    assert f.headers['content-type'] == 'application/pdf'
+    assert f.headers['content-disposition'] == 'attachment; filename="result.pdf"'
+    assert client.get(f'/jobs/{body["id"]}').status_code == 404
+    assert list(root.iterdir()) == []
+
+
+def test_to_word_result_and_estimate(client, make_pdf):
+    r = post(client, make_pdf(pages=3).read_bytes(), name='a.pdf', tool='to-word')
+    assert r.status_code == 202 and r.json()['estimate_s'] == 17  # 4 * 3 + 5
+    wait_for(client, r.json()['id'], 'done')
+    f = client.get(f'/jobs/{r.json()["id"]}/file')
+    assert f.headers['content-type'] == DOCX_TYPE
+    assert f.headers['content-disposition'] == 'attachment; filename="result.docx"'
+
+
+def test_result_once_then_gone(client, docx_bytes):
+    jid = post(client, docx_bytes).json()['id']
+    wait_for(client, jid, 'done')
+    assert client.get(f'/jobs/{jid}/file').status_code == 200
+    r = client.get(f'/jobs/{jid}/file')
+    assert r.status_code == 404 and r.json() == {'message': messages.GONE}
+
+
+def test_file_not_done_is_409(client, engine, docx_bytes):
+    engine.gate = threading.Event()
+    jid = post(client, docx_bytes).json()['id']
+    r = client.get(f'/jobs/{jid}/file')
+    assert r.status_code == 409 and r.json() == {'message': messages.GONE}
+    assert client.get('/jobs/unknown/file').status_code == 404
+
+
+def test_position_counts_jobs_ahead(client, engine, docx_bytes):
+    engine.gate = threading.Event()
+    a = post(client, docx_bytes).json()
+    wait_for(client, a['id'], 'working')
+    b = post(client, docx_bytes).json()
+    c = post(client, docx_bytes).json()
+    assert (b['position'], c['position']) == (0, 1)
+    assert client.get(f'/jobs/{b["id"]}').json() == {'state': 'queued', 'position': 0}
+    assert client.get(f'/jobs/{c["id"]}').json() == {'state': 'queued', 'position': 1}
+    assert client.get(f'/jobs/{a["id"]}').json() == {'state': 'working'}
+    engine.gate.set()
+    wait_for(client, c['id'], 'done')
+
+
+def test_queue_full_busy(client, engine, docx_bytes):
+    engine.gate = threading.Event()
+    a = post(client, docx_bytes).json()
+    wait_for(client, a['id'], 'working')
+    for _ in range(5):
+        assert post(client, docx_bytes).status_code == 202
+    r = post(client, docx_bytes)
+    assert r.status_code == 503 and r.json() == {'message': messages.BUSY}
+
+
+def test_rate_limit_21st_file(root, engine, clock, docx_bytes, make_pdf):
+    with make_client(engine, clock, max_waiting=100) as client:
+        for _ in range(5):  # refused uploads do not count
+            assert post(client, make_pdf().read_bytes(), name='a.pdf', ip='1.1.1.1').status_code == 415
+        for _ in range(20):
+            assert post(client, docx_bytes, ip='1.1.1.1').status_code == 202
+        r = post(client, docx_bytes, ip='1.1.1.1')
+        assert r.status_code == 429 and r.json() == {'message': messages.RATE}
+        assert post(client, docx_bytes, ip='2.2.2.2').status_code == 202
+        clock.t += 3601
+        assert post(client, docx_bytes, ip='1.1.1.1').status_code == 202
+
+
+def test_client_ip_from_forwarded_for(root, engine, clock, docx_bytes):
+    settings = Settings(allowed_origins=(SITE,), rate_per_hour=1, max_waiting=100)
+    with TestClient(create_app(settings, engine, clock)) as client:
+        h = {'Origin': SITE, 'X-Forwarded-For': '9.9.9.9, 10.0.0.1'}
+        files = {'file': ('a.docx', docx_bytes)}
+        assert client.post('/jobs', files=files, data={'tool': 'to-pdf'}, headers=h).status_code == 202
+        assert client.post('/jobs', files=files, data={'tool': 'to-pdf'}, headers=h).status_code == 429
+
+
+def test_failed_job_message(client, engine, docx_bytes):
+    engine.error = ConvertError(messages.TOO_BIG_MEMORY, 422)
+    jid = post(client, docx_bytes).json()['id']
+    body = wait_for(client, jid, 'failed')
+    assert body == {'state': 'failed', 'message': messages.TOO_BIG_MEMORY}
+    assert client.get(f'/jobs/{jid}/file').status_code == 409
+
+
+def test_unexpected_error_is_unreadable_and_logs_type_only(client, engine, docx_bytes, caplog):
+    caplog.set_level(logging.INFO)
+    engine.error = RuntimeError('/secret/path/leak')
+    jid = post(client, docx_bytes).json()['id']
+    assert wait_for(client, jid, 'failed')['message'] == messages.UNREADABLE
+    assert 'RuntimeError' in caplog.text and 'leak' not in caplog.text
+    assert 'result=failed:UNREADABLE' in caplog.text
+
+
+def test_cancel_queued_removes(client, engine, root, docx_bytes):
+    engine.gate = threading.Event()
+    a = post(client, docx_bytes).json()
+    wait_for(client, a['id'], 'working')
+    b = post(client, docx_bytes).json()
+    assert client.delete(f'/jobs/{b["id"]}').status_code == 204
+    assert client.get(f'/jobs/{b["id"]}').status_code == 404
+    assert not (root / b['id']).exists()
+    c = post(client, docx_bytes).json()
+    assert c['position'] == 0
+    assert client.delete('/jobs/unknown').status_code == 204
+
+
+def test_cancel_running_kills_and_cleans(client, engine, root, docx_bytes):
+    engine.sleep_cmd = True
+    a = post(client, docx_bytes).json()
+    wait_for(client, a['id'], 'working')
+    b = post(client, docx_bytes).json()
+    engine.sleep_cmd = False
+    assert client.delete(f'/jobs/{a["id"]}').status_code == 204
+    assert not (root / a['id']).exists()
+    assert client.get(f'/jobs/{a["id"]}').status_code == 404
+    wait_for(client, b['id'], 'done')
+
+
+def test_sweeper_removes_old_jobs(client, root, clock, docx_bytes):
+    jid = post(client, docx_bytes).json()['id']
+    wait_for(client, jid, 'done')
+    (root / 'stray').mkdir()
+    clock.t += 601
+    client.app.state.store.sweep()
+    assert client.get(f'/jobs/{jid}').status_code == 404
+    assert list(root.iterdir()) == []
+
+
+def test_startup_empties_jobs_root(root, engine, clock):
+    (root / 'old-job').mkdir(parents=True)
+    (root / 'old-job' / 'x').write_text('x')
+    with make_client(engine, clock):
+        assert root.is_dir() and list(root.iterdir()) == []
+
+
+def test_no_filename_in_logs(client, engine, docx_bytes, make_pdf, caplog):
+    caplog.set_level(logging.DEBUG)
+    r = post(client, make_pdf().read_bytes(), name='secret-plan.pdf')
+    assert r.status_code == 415
+    jid = post(client, docx_bytes, name='secret-plan.docx').json()['id']
+    wait_for(client, jid, 'done')
+    client.get(f'/jobs/{jid}/file')
+    assert 'secret-plan' not in caplog.text
+    assert 'tool=to-pdf kind=docx' in caplog.text and 'result=done' in caplog.text
