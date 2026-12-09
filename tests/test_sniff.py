@@ -67,7 +67,7 @@ def test_zip_without_office_parts_is_unreadable(tmp_path):
 
 def test_corrupt_zip_is_unreadable(write_bytes):
     with pytest.raises(ConvertError) as e:
-        detect_kind(write_bytes(b'PK' + b'junk' * 50, 'a.docx'), 'a.docx')
+        detect_kind(write_bytes(b'PK\x03\x04' + b'junk' * 50, 'a.docx'), 'a.docx')
     assert e.value.message == messages.UNREADABLE
     assert e.value.status == 415
 
