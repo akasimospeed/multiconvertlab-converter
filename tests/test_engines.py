@@ -42,7 +42,7 @@ def test_epub_uses_reference_doc_when_set(tmp_path, monkeypatch):
 
     monkeypatch.setenv('PANDOC_REFERENCE_DOC', '/app/reference.docx')
     assert _pandoc_cmd(Path('in.epub'), Path('out.docx')) == [
-        'pandoc', '--sandbox', '--reference-doc=/app/reference.docx', 'in.epub', 'out.docx',
+        'pandoc', '--sandbox', '--reference-doc=/app/reference.docx', 'in.epub', '-o', 'out.docx',
     ]
 
 
