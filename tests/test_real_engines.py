@@ -58,6 +58,21 @@ def test_docx_to_pdf_keeps_text_and_scripts(tmp_path):
 
 
 @needs_tools
+def test_pandoc_reads_the_sample_epub(tmp_path):
+    """Shows pandoc's own error text if the EPUB step breaks."""
+    import subprocess
+
+    src = tmp_path / 'input.epub'
+    shutil.copy(DATA / 'book.epub', src)
+    r = subprocess.run(
+        ['pandoc', '--sandbox', str(src), '-o', str(tmp_path / 'book.docx')],
+        capture_output=True, text=True, cwd=tmp_path,
+    )
+    version = subprocess.run(['pandoc', '--version'], capture_output=True, text=True).stdout.splitlines()[0]
+    assert r.returncode == 0, f'{version}: {r.stderr[-1500:]}'
+
+
+@needs_tools
 def test_epub_to_pdf(tmp_path):
     work = _work(tmp_path, 'job')
     src = work / 'input.epub'
