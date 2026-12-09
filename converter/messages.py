@@ -9,6 +9,7 @@ TIMEOUT = 'This file took too long to convert. Try a smaller file.'
 BUSY = 'The converter is busy. Try again in a minute.'
 RATE = 'You’ve converted a lot of files. Try again in an hour.'
 ORIGIN = 'This converter only works from multiconvertlab.com.'
+UPLOAD_SLOW = 'The upload took too long. Check your connection and try again.'
 GONE = 'This file is no longer on the server. Please convert it again.'
 
 

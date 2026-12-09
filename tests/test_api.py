@@ -362,13 +362,13 @@ def test_two_downloads_one_file_one_gone(client, docx_bytes):
     assert sorted(r.status_code for r in rs) == [200, 404]
 
 
-def test_sweeper_skips_folder_being_downloaded(client, root, docx_bytes):
+def test_sweeper_skips_folder_being_downloaded(client, root, clock, docx_bytes):
     jid = post(client, docx_bytes).json()['id']
     wait_for(client, jid, 'done')
     store = client.app.state.store
     job = store.jobs[jid]
     store.remove(job)
-    store.downloading.add(jid)
+    store.downloading[jid] = clock()
     store.sweep()
     assert (root / jid).is_dir()
 
@@ -399,3 +399,73 @@ def test_chunked_upload_over_cap_is_413(client, root):
     r = client.post('/jobs', content=body(), headers={'Origin': SITE, 'Content-Type': 'multipart/form-data; boundary=bnd'})
     assert r.status_code == 413 and r.json() == {'message': messages.TOO_BIG_UPLOAD}
     assert list(root.iterdir()) == []
+
+
+def test_range_request_still_cleans_up(client, root, clock, docx_bytes):
+    jid = post(client, docx_bytes).json()['id']
+    wait_for(client, jid, 'done')
+    r = client.get(f'/jobs/{jid}/file', headers={'Range': 'bytes=999-'})
+    assert r.status_code == 200 and r.content == b'RESULT'
+    assert list(root.iterdir()) == []
+
+
+def test_stuck_download_folder_is_swept_after_keep_s(client, root, clock, docx_bytes):
+    jid = post(client, docx_bytes).json()['id']
+    wait_for(client, jid, 'done')
+    store = client.app.state.store
+    store.remove(store.jobs[jid])
+    store.downloading[jid] = clock()
+    clock.t += 601
+    store.sweep()
+    assert list(root.iterdir()) == [] and store.downloading == {}
+
+
+def test_catch_all_in_route_is_unreadable(client, root, docx_bytes, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError('x')
+
+    monkeypatch.setattr('converter.app.detect_kind', boom)
+    r = post(client, docx_bytes)
+    assert r.status_code == 415 and r.json() == {'message': messages.UNREADABLE}
+    assert r.headers['access-control-allow-origin'] == SITE
+    assert list(root.iterdir()) == []
+
+
+def test_slow_upload_times_out(root, engine, clock):
+    import asyncio
+
+    nl = bytes([13, 10])
+    head = b'--bnd' + nl + b'Content-Disposition: form-data; name="file"; filename="a.docx"' + nl + nl + b'abc'
+    settings = Settings(allowed_origins=(SITE,), upload_timeout_s=0.3)
+    app = create_app(settings, engine, clock)
+    sent = []
+    calls = {'n': 0}
+
+    async def receive():
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return {'type': 'http.request', 'body': head, 'more_body': True}
+        await asyncio.sleep(5)
+        return {'type': 'http.request', 'body': b'', 'more_body': False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'POST', 'path': '/jobs',
+        'raw_path': b'/jobs', 'query_string': b'', 'root_path': '', 'scheme': 'http', 'server': ('t', 80),
+        'client': ('1.2.3.4', 1),
+        'headers': [(b'origin', SITE.encode()), (b'content-type', b'multipart/form-data; boundary=bnd')],
+        'state': {},
+    }
+
+    async def go():
+        app.state.store.reset_root()
+        await app(scope, receive, send)
+
+    start = time.time()
+    asyncio.run(go())
+    assert time.time() - start < 3
+    assert sent[0]['status'] == 408
+    assert messages.UPLOAD_SLOW.encode() in sent[1]['body']
+    assert list(root.iterdir()) == [] and app.state.store.uploading == set()

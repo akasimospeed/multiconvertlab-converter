@@ -57,7 +57,7 @@ class JobStore:
         self.waiting: list[Job] = []
         self.running: Job | None = None
         self.uploading: set[str] = set()
-        self.downloading: set[str] = set()
+        self.downloading: dict[str, float] = {}  # job id -> when the download started
 
     def reset_root(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
@@ -108,7 +108,11 @@ class JobStore:
             if job.finished_at is not None and now - job.finished_at > self.settings.keep_s:
                 self.remove(job)
                 shutil.rmtree(job.dir, ignore_errors=True)
-        known = set(self.jobs) | self.uploading | self.downloading
+        for job_id, since in list(self.downloading.items()):
+            if now - since > self.settings.keep_s:
+                del self.downloading[job_id]
+                shutil.rmtree(self.root / job_id, ignore_errors=True)
+        known = set(self.jobs) | self.uploading | set(self.downloading)
         try:
             entries = list(self.root.iterdir())
         except OSError:

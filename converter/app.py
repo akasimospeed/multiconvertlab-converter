@@ -52,7 +52,7 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else 'unknown'
 
 
-async def read_upload(request: Request, job: Job, max_bytes: int) -> tuple[str | None, str | None]:
+async def read_upload(request: Request, job: Job, max_bytes: int, timeout_s: float) -> tuple[str | None, str | None]:
     """Stream the multipart body to job.dir/upload. Returns (filename, tool)."""
     ctype, opts = parse_options_header(request.headers.get('content-type', ''))
     boundary = opts.get(b'boundary')
@@ -121,14 +121,17 @@ async def read_upload(request: Request, job: Job, max_bytes: int) -> tuple[str |
     )
     total = 0
     try:
-        async for chunk in request.stream():
-            total += len(chunk)
-            if total > max_bytes + OVERHEAD_BYTES:
-                raise ConvertError(messages.TOO_BIG_UPLOAD, 413)
-            parser.write(chunk)
+        async with asyncio.timeout(timeout_s):
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > max_bytes + OVERHEAD_BYTES:
+                    raise ConvertError(messages.TOO_BIG_UPLOAD, 413)
+                parser.write(chunk)
         parser.finalize()
     except ConvertError:
         raise
+    except TimeoutError:
+        raise ConvertError(messages.UPLOAD_SLOW, 408)
     except Exception as e:
         if isinstance(e, asyncio.CancelledError):
             raise
@@ -285,7 +288,7 @@ def create_app(
             raise ConvertError(messages.BUSY, 503)
         job = store.new_job()
         try:
-            filename, tool = await read_upload(request, job, settings.max_bytes)
+            filename, tool = await read_upload(request, job, settings.max_bytes, settings.upload_timeout_s)
             if tool not in RESULTS:
                 raise _bad_request()
             job.tool = tool  # type: ignore[assignment]
@@ -331,7 +334,7 @@ def create_app(
         return {'state': job.state}
 
     @app.get('/jobs/{job_id}/file')
-    async def job_file(job_id: str):
+    async def job_file(job_id: str, request: Request):
         job = store.jobs.get(job_id)
         if job is None:
             raise ConvertError(messages.GONE, 404)
@@ -340,11 +343,13 @@ def create_app(
         name, media_type = RESULTS[job.tool]
 
         store.remove(job)
-        store.downloading.add(job.id)
+        store.downloading[job.id] = clock()
+        # No Range support: a refused Range would skip the cleanup below.
+        request.scope['headers'] = [(k, v) for k, v in request.scope['headers'] if k.lower() != b'range']
 
         async def cleanup() -> None:
             shutil.rmtree(job.dir, ignore_errors=True)
-            store.downloading.discard(job.id)
+            store.downloading.pop(job.id, None)
 
         return FileResponse(job.result, media_type=media_type, filename=name, background=BackgroundTask(cleanup))
 

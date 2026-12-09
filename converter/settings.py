@@ -17,6 +17,7 @@ class Settings:
     timeout_s: int = 180
     memory_limit: int = 430_000_000
     keep_s: int = 600
+    upload_timeout_s: float = 120
 
 
 def load_settings() -> Settings:
