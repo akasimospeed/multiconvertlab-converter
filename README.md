@@ -19,7 +19,7 @@ python -m venv .venv
 - `POST /jobs` (multipart `file`, `tool` = `to-pdf` | `to-word`) → `{id, position, estimate_s}`; `GET /jobs/{id}` → state; `GET /jobs/{id}/file` → the result (then deleted); `DELETE /jobs/{id}` stops it; `GET /health`.
 - One conversion at a time, at most 5 waiting, 20 files per hour per visitor, uploads up to 20 MB, PDF → Word up to 30 pages.
 - Each conversion runs in a child process with a 180 s limit and a 430 MB memory limit for the whole process tree.
-- Files live in a temporary folder that is deleted after download, on Stop, on failure, and in any case within 10 minutes. File names are never logged.
+- Files live in a temporary folder that is deleted after download, on Stop, on failure, and in any case within 10 minutes of the conversion ending. File names are never logged.
 - LibreOffice (Office → PDF), pandoc 3.14 with `--sandbox` (EPUB → Word, then LibreOffice), pdf2docx (PDF → Word).
 - The Docker build runs the whole test suite inside the image (real LibreOffice, pandoc and pdf2docx); a failing test stops the deploy.
 

@@ -16,7 +16,7 @@ class Settings:
     rate_per_hour: int = 20
     timeout_s: int = 180
     memory_limit: int = 430_000_000
-    keep_s: int = 600
+    keep_s: int = 570  # + one sweep (30 s) = gone at most 10 minutes after the job ends
     upload_timeout_s: float = 120
 
 

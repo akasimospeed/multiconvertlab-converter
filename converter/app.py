@@ -343,7 +343,8 @@ def create_app(
         name, media_type = RESULTS[job.tool]
 
         store.remove(job)
-        store.downloading[job.id] = clock()
+        # Count from the end of the conversion, so a stuck download is still gone within keep_s + one sweep.
+        store.downloading[job.id] = job.finished_at if job.finished_at is not None else clock()
         # No Range support: a refused Range would skip the cleanup below.
         request.scope['headers'] = [(k, v) for k, v in request.scope['headers'] if k.lower() != b'range']
 

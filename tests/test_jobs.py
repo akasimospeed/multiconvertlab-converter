@@ -62,7 +62,7 @@ def test_sweep_removes_old_and_orphans(tmp_path):
     j.state, j.finished_at = 'failed', clock()
     store.jobs[j.id] = j
     (tmp_path / 'jobs' / 'stray').mkdir()
-    clock.t += 599
+    clock.t += 569
     store.sweep()
     assert j.id in store.jobs and not (tmp_path / 'jobs' / 'stray').exists()
     clock.t += 2

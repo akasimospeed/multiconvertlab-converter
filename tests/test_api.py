@@ -469,3 +469,31 @@ def test_slow_upload_times_out(root, engine, clock):
     assert sent[0]['status'] == 408
     assert messages.UPLOAD_SLOW.encode() in sent[1]['body']
     assert list(root.iterdir()) == [] and app.state.store.uploading == set()
+
+
+def test_files_are_gone_within_ten_minutes_of_the_job_ending():
+    from converter.app import SWEEP_EVERY_S
+    from converter.settings import load_settings
+
+    assert load_settings().keep_s + SWEEP_EVERY_S <= 600
+
+
+def test_stuck_download_counts_from_the_end_of_the_conversion(client, root, clock, docx_bytes, monkeypatch):
+    class NoCleanup:  # the download "never finishes": its cleanup never runs
+        def __init__(self, *a, **k):
+            pass
+
+        async def __call__(self):
+            pass
+
+    monkeypatch.setattr('converter.app.BackgroundTask', NoCleanup)
+    jid = post(client, docx_bytes).json()['id']
+    wait_for(client, jid, 'done')
+    store = client.app.state.store
+    finished = store.jobs[jid].finished_at
+    clock.t += 500  # the download starts late
+    assert client.get(f'/jobs/{jid}/file').status_code == 200
+    assert store.downloading[jid] == finished
+    clock.t = finished + store.settings.keep_s + 1
+    store.sweep()
+    assert list(root.iterdir()) == [] and store.downloading == {}
