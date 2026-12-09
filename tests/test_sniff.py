@@ -1,5 +1,3 @@
-import os
-
 import pytest
 
 from converter import messages
@@ -41,16 +39,19 @@ def test_ole2_with_other_name_is_unreadable(write_bytes):
     with pytest.raises(ConvertError) as e:
         detect_kind(write_bytes(OLE2, 'a.txt'), 'a.txt')
     assert e.value.message == messages.UNREADABLE
+    assert e.value.status == 415
 
 
 def test_rtf_and_pdf_magic(write_bytes):
-    assert detect_kind(write_bytes(b'{\rtf1 hello}', 'x.bin'), 'x.bin') == 'rtf'
+    rtf = b'{\\rtf1\\ansi hello}'
+    assert rtf[1:2] == bytes([92])
+    assert detect_kind(write_bytes(rtf, 'x.bin'), 'x.bin') == 'rtf'
     assert detect_kind(write_bytes(b'%PDF-1.7 rest', 'x.dat'), 'x.dat') == 'pdf'
 
 
 def test_unknown_is_unreadable(write_bytes):
     with pytest.raises(ConvertError) as e:
-        detect_kind(write_bytes(os.urandom(200), 'a.docx'), 'a.docx')
+        detect_kind(write_bytes(bytes(range(1, 201)), 'a.docx'), 'a.docx')
     assert e.value.message == messages.UNREADABLE
     assert e.value.status == 415
 
@@ -60,9 +61,26 @@ def test_zip_without_office_parts_is_unreadable(tmp_path):
     p = make_zip(tmp_path / 'a.docx', {'readme.txt': 'hi'})
     with pytest.raises(ConvertError) as e:
         detect_kind(p, 'a.docx')
+    assert e.value.message == messages.UNREADABLE
     assert e.value.status == 415
 
 
-def test_short_and_empty_files_unreadable(write_bytes):
-    with pytest.raises(ConvertError):
+def test_corrupt_zip_is_unreadable(write_bytes):
+    with pytest.raises(ConvertError) as e:
+        detect_kind(write_bytes(b'PK' + b'junk' * 50, 'a.docx'), 'a.docx')
+    assert e.value.message == messages.UNREADABLE
+    assert e.value.status == 415
+
+
+def test_empty_file_is_unreadable(write_bytes):
+    with pytest.raises(ConvertError) as e:
         detect_kind(write_bytes(b'', 'e.docx'), 'e.docx')
+    assert e.value.message == messages.UNREADABLE
+    assert e.value.status == 415
+
+
+def test_main_part_decides_over_folders(tmp_path):
+    from tests.conftest import make_zip
+    ct = '<Types><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>'
+    p = make_zip(tmp_path / 'a.docx', {'[Content_Types].xml': ct, 'word/x.xml': '<w/>', 'ppt/presentation.xml': '<p/>'})
+    assert detect_kind(p, 'a.docx') == 'pptx'
