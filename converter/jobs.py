@@ -57,6 +57,7 @@ class JobStore:
         self.waiting: list[Job] = []
         self.running: Job | None = None
         self.uploading: set[str] = set()
+        self.downloading: set[str] = set()
 
     def reset_root(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
@@ -78,13 +79,13 @@ class JobStore:
         if len(self.waiting) >= self.settings.max_waiting:
             raise ConvertError(messages.BUSY, 503)
         self.uploading.discard(job.id)
-        position = len(self.waiting)
+        position = len(self.waiting) + (1 if self.running else 0)
         self.waiting.append(job)
         self.jobs[job.id] = job
         return position
 
     def position(self, job: Job) -> int:
-        return self.waiting.index(job)
+        return self.waiting.index(job) + (1 if self.running else 0)
 
     def remove(self, job: Job) -> None:
         self.jobs.pop(job.id, None)
@@ -107,7 +108,7 @@ class JobStore:
             if job.finished_at is not None and now - job.finished_at > self.settings.keep_s:
                 self.remove(job)
                 shutil.rmtree(job.dir, ignore_errors=True)
-        known = set(self.jobs) | self.uploading
+        known = set(self.jobs) | self.uploading | self.downloading
         try:
             entries = list(self.root.iterdir())
         except OSError:

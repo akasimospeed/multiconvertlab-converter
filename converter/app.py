@@ -30,6 +30,7 @@ SWEEP_EVERY_S = 30
 REFUSAL_LOG_EVERY_S = 3600
 OVERHEAD_BYTES = 1_000_000  # multipart boundaries and the small `tool` field
 FIELD_MAX_BYTES = 100
+MAX_UPLOADS = 3
 
 RESULTS = {
     'to-pdf': ('result.pdf', 'application/pdf'),
@@ -280,6 +281,8 @@ def create_app(
         if length > settings.max_bytes + OVERHEAD_BYTES:
             raise ConvertError(messages.TOO_BIG_UPLOAD, 413)
 
+        if len(store.uploading) >= MAX_UPLOADS:
+            raise ConvertError(messages.BUSY, 503)
         job = store.new_job()
         try:
             filename, tool = await read_upload(request, job, settings.max_bytes)
@@ -302,6 +305,13 @@ def create_app(
             else:
                 estimate = 6 + 3 * math.ceil(job.size / 1_000_000)
             position = store.enqueue(job)
+        except ConvertError:
+            store.discard(job)
+            raise
+        except Exception as e:
+            store.discard(job)
+            log.warning('upload error type=%s', type(e).__name__)
+            raise ConvertError(messages.UNREADABLE, 415)
         except BaseException:
             store.discard(job)
             raise
@@ -329,9 +339,12 @@ def create_app(
             raise ConvertError(messages.GONE, 409)
         name, media_type = RESULTS[job.tool]
 
-        def cleanup() -> None:
-            store.remove(job)
+        store.remove(job)
+        store.downloading.add(job.id)
+
+        async def cleanup() -> None:
             shutil.rmtree(job.dir, ignore_errors=True)
+            store.downloading.discard(job.id)
 
         return FileResponse(job.result, media_type=media_type, filename=name, background=BackgroundTask(cleanup))
 

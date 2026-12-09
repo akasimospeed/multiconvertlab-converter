@@ -104,6 +104,21 @@ def wait_for(client, job_id, state, timeout=10):
 
 
 @pytest.fixture
+def make_zip_file(tmp_path):
+    import zipfile
+
+    def build():
+        p = tmp_path / 'bad.docx'
+        with zipfile.ZipFile(p, 'w', zipfile.ZIP_DEFLATED) as z:
+            z.writestr('[Content_Types].xml', '<Types>' + 'a' * 2000 + '</Types>')
+        raw = bytearray(p.read_bytes())
+        raw[60:70] = bytes([255]) * 10  # damage the deflate stream
+        return bytes(raw)
+
+    return build
+
+
+@pytest.fixture
 def docx_bytes(make_docx):
     return make_docx().read_bytes()
 
@@ -219,9 +234,9 @@ def test_position_counts_jobs_ahead(client, engine, docx_bytes):
     wait_for(client, a['id'], 'working')
     b = post(client, docx_bytes).json()
     c = post(client, docx_bytes).json()
-    assert (b['position'], c['position']) == (0, 1)
-    assert client.get(f'/jobs/{b["id"]}').json() == {'state': 'queued', 'position': 0}
-    assert client.get(f'/jobs/{c["id"]}').json() == {'state': 'queued', 'position': 1}
+    assert (b['position'], c['position']) == (1, 2)
+    assert client.get(f'/jobs/{b["id"]}').json() == {'state': 'queued', 'position': 1}
+    assert client.get(f'/jobs/{c["id"]}').json() == {'state': 'queued', 'position': 2}
     assert client.get(f'/jobs/{a["id"]}').json() == {'state': 'working'}
     engine.gate.set()
     wait_for(client, c['id'], 'done')
@@ -285,7 +300,7 @@ def test_cancel_queued_removes(client, engine, root, docx_bytes):
     assert client.get(f'/jobs/{b["id"]}').status_code == 404
     assert not (root / b['id']).exists()
     c = post(client, docx_bytes).json()
-    assert c['position'] == 0
+    assert c['position'] == 1
     assert client.delete('/jobs/unknown').status_code == 204
 
 
@@ -327,3 +342,60 @@ def test_no_filename_in_logs(client, engine, docx_bytes, make_pdf, caplog):
     client.get(f'/jobs/{jid}/file')
     assert 'secret-plan' not in caplog.text
     assert 'tool=to-pdf kind=docx' in caplog.text and 'result=done' in caplog.text
+
+
+def test_damaged_upload_is_unreadable_not_500(client, root, make_zip_file):
+    data = make_zip_file()
+    r = post(client, data)
+    assert r.status_code == 415 and r.json() == {'message': messages.UNREADABLE}
+    assert r.headers['access-control-allow-origin'] == SITE
+    assert list(root.iterdir()) == []
+
+
+def test_two_downloads_one_file_one_gone(client, docx_bytes):
+    jid = post(client, docx_bytes).json()['id']
+    wait_for(client, jid, 'done')
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(2) as ex:
+        rs = list(ex.map(lambda _: client.get(f'/jobs/{jid}/file'), range(2)))
+    assert sorted(r.status_code for r in rs) == [200, 404]
+
+
+def test_sweeper_skips_folder_being_downloaded(client, root, docx_bytes):
+    jid = post(client, docx_bytes).json()['id']
+    wait_for(client, jid, 'done')
+    store = client.app.state.store
+    job = store.jobs[jid]
+    store.remove(job)
+    store.downloading.add(jid)
+    store.sweep()
+    assert (root / jid).is_dir()
+
+
+def test_fourth_parallel_upload_is_busy(client, root, docx_bytes):
+    store = client.app.state.store
+    store.uploading.update({'x1', 'x2', 'x3'})
+    r = post(client, docx_bytes)
+    assert r.status_code == 503 and r.json() == {'message': messages.BUSY}
+    store.uploading.clear()
+    assert list(root.iterdir()) == []
+
+
+def test_chunked_upload_over_cap_is_413(client, root):
+    nl = bytes([13, 10])
+    b = b'--bnd'
+    head = (
+        b + nl + b'Content-Disposition: form-data; name="tool"' + nl + nl + b'to-pdf' + nl
+        + b + nl + b'Content-Disposition: form-data; name="file"; filename="a.docx"' + nl + nl
+    )
+
+    def body():  # a generator has no Content-Length: sent chunked
+        yield head
+        for _ in range(21):
+            yield b'0' * 1_000_000
+        yield nl + b + b'--' + nl
+
+    r = client.post('/jobs', content=body(), headers={'Origin': SITE, 'Content-Type': 'multipart/form-data; boundary=bnd'})
+    assert r.status_code == 413 and r.json() == {'message': messages.TOO_BIG_UPLOAD}
+    assert list(root.iterdir()) == []

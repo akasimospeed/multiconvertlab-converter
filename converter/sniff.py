@@ -1,4 +1,5 @@
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Literal
 
@@ -71,7 +72,7 @@ def _zip_kind(path: Path) -> Kind:
                     return 'xlsx'
                 if any(n.startswith('ppt/') for n in names):
                     return 'pptx'
-    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError, RuntimeError):
+    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError, RuntimeError, zlib.error, EOFError):
         pass
     raise _unreadable()
 
